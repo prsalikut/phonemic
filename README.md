@@ -4,7 +4,7 @@ A Windows desktop app that lets you use your phone's microphone as a PC micropho
 Nothing to install on the phone: it just opens a web page served by the PC.
 
 ```
-phone browser --(HTTPS + WebSocket, 16-bit PCM)--> Phone Mic app --> "CABLE Input" --> "CABLE Output" = mic in any app
+phone browser --(HTTPS, 16-bit PCM)--> Phone Mic app --> "CABLE Input" --> "CABLE Output" = mic in any app
                                                                  \--> your headphones (optional "Listen")
 ```
 
@@ -60,8 +60,8 @@ The first time, allow the app through Windows Firewall when asked.
 ## How it works
 
 - `src/main.rs`: the desktop window (egui): QR code, status, level meter, device pickers.
-- `src/server.rs`: HTTPS server (self-signed cert via rcgen, kept between runs) and the WebSocket endpoint.
+- `src/server.rs`: HTTPS server (self-signed cert via rcgen, kept between runs). Audio arrives as small HTTPS POSTs, because iPhone Safari blocks WebSockets to self-signed certificates.
 - `src/audio.rs`: per-device queues with a linear resampler, and cpal output streams. Latency is capped at
   about 200 ms by dropping stale audio.
-- `static/index.html`: phone page; captures the mic with `getUserMedia` and reconnects automatically.
+- `static/index.html`: phone page; captures the mic with `getUserMedia` and reports errors back to the app.
 - `static/worklet.js`: AudioWorklet that converts samples to 16-bit PCM in 20 ms chunks.
