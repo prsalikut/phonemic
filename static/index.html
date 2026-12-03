@@ -30,10 +30,11 @@ const gain = document.getElementById('gain');
 const gv = document.getElementById('gv');
 let ctx, stream, node, wakeLock, sid;
 let queue = [], sending = false, failures = 0;
+let ws = null, wsOpen = false, useWs = true;
 
 function setStatus(t) { statusEl.textContent = t; }
 // Tell the PC app what happened, so problems show up in its window.
-function report(msg) { fetch('/event', { method: 'POST', body: msg }).catch(() => {}); }
+function report(msg) { fetch('event', { method: 'POST', body: msg }).catch(() => {}); }
 
 // Send queued PCM chunks to the PC in order, one request at a time.
 async function pump() {
@@ -45,17 +46,17 @@ async function pump() {
   let off = 0;
   for (const c of chunks) { body.set(new Uint8Array(c), off); off += c.byteLength; }
   try {
-    const r = await fetch(`/audio?sid=${sid}&rate=${ctx.sampleRate}`, { method: 'POST', body });
+    const r = await fetch(`audio?sid=${sid}&rate=${ctx.sampleRate}`, { method: 'POST', body });
     if (!r.ok) throw new Error('HTTP ' + r.status);
     if (failures) setStatus(`Streaming to PC at ${ctx.sampleRate} Hz. Keep this screen open.`);
     failures = 0;
   } catch (e) {
-    if (++failures === 1 || failures % 20 === 0) setStatus("Can't reach the PC (is the app running?) - retrying...");
+    if (++failures === 1 || failures % 20 === 0) setStatus("Can't reach the PC (is the Phone Mic app still open?) - retrying...");
   }
   sending = false;
-  // Don't build up delay: if we fell behind by more than ~0.5 s, drop the backlog.
+  // Don't build up delay: if we fell behind by more than ~2 s, drop the backlog.
   const queued = queue.reduce((n, c) => n + c.byteLength, 0) / 2;
-  if (ctx && queued > ctx.sampleRate / 2) queue = [];
+  if (ctx && queued > ctx.sampleRate * 2) queue = [];
   pump();
 }
 
@@ -81,7 +82,7 @@ async function startInner() {
   ctx = new AudioContext({ latencyHint: 'interactive' });
   if (ctx.state !== 'running') await ctx.resume();
   if (!ctx.audioWorklet) throw new Error('this browser is too old (no AudioWorklet)');
-  await ctx.audioWorklet.addModule('/worklet.js');
+  await ctx.audioWorklet.addModule('worklet.js');
   const src = ctx.createMediaStreamSource(stream);
   node = new AudioWorkletNode(ctx, 'pcm-sender');
   node.port.postMessage({ gain: parseFloat(gain.value) });
@@ -90,9 +91,15 @@ async function startInner() {
 
   node.port.onmessage = (e) => {
     level.style.width = Math.min(100, e.data.peak * 100) + '%';
-    queue.push(e.data.pcm);
-    pump();
+    if (wsOpen) {
+      // Continuous stream. If the link stalls, don't pile up more than ~1 s.
+      if (ws.bufferedAmount < ctx.sampleRate * 2) ws.send(e.data.pcm);
+    } else {
+      queue.push(e.data.pcm);
+      pump();
+    }
   };
+  connectWs();
   src.connect(node);
   // The worklet must be connected to the graph to run on some browsers; route through a muted gain.
   const mute = ctx.createGain(); mute.gain.value = 0;
@@ -103,8 +110,30 @@ async function startInner() {
   setStatus(`Streaming to PC at ${ctx.sampleRate} Hz. Keep this screen open.`);
 }
 
+// Prefer one continuous WebSocket stream (smooth over the internet); fall back to
+// POSTs if the browser or network won't open it. Reconnects while the mic is on.
+function connectWs() {
+  if (!useWs || !ctx) return;
+  const u = new URL('ws', location.href);
+  u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
+  let opened = false;
+  try { ws = new WebSocket(u); } catch { useWs = false; return; }
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => {
+    opened = true; wsOpen = true;
+    ws.send(JSON.stringify({ rate: ctx.sampleRate }));
+    setStatus(`Streaming to PC at ${ctx.sampleRate} Hz. Keep this screen open.`);
+  };
+  ws.onclose = () => {
+    wsOpen = false;
+    if (!opened) { useWs = false; report('WebSocket unavailable, using fallback'); return; }
+    if (ctx) setTimeout(connectWs, 1000);
+  };
+}
+
 function stop() {
   const c = ctx; ctx = null; queue = [];
+  wsOpen = false; if (ws) { ws.onclose = null; ws.close(); ws = null; }
   stream && stream.getTracks().forEach(t => t.stop());
   c && c.close();
   wakeLock && wakeLock.release().catch(() => {});

@@ -1,9 +1,12 @@
-//! HTTPS server the phone connects to.
+//! Web server for the phone page.
 //!
-//! Audio arrives as small HTTPS POSTs (`/audio?sid=..&rate=..`, body = 16-bit
-//! little-endian mono PCM) rather than a WebSocket: iPhone Safari refuses
-//! WebSockets to a self-signed certificate even after the user accepts the
-//! page's certificate warning, but same-origin fetch() works.
+//! The same routes are served twice:
+//! - on the LAN over HTTPS (self-signed cert) at `https://<pc-ip>:8443/`, and
+//! - on a private `127.0.0.1` port over plain HTTP under `/<secret token>/`, which
+//!   the Cloudflare tunnel publishes as `https://<random>.trycloudflare.com/<token>/`.
+//!
+//! Audio arrives as small POSTs (`audio?sid=..&rate=..`, body = 16-bit
+//! little-endian mono PCM). The page uses relative URLs so it works under both.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -14,8 +17,10 @@ use std::time::Instant;
 
 use anyhow::{anyhow, Result};
 use axum::body::Bytes;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Query, State};
-use axum::response::Html;
+use axum::http::HeaderMap;
+use axum::response::{Html, IntoResponse, Redirect};
 use axum::routing::{get, post};
 use axum::Router;
 use axum_server::tls_rustls::RustlsConfig;
@@ -25,7 +30,7 @@ use crate::Shared;
 const INDEX_HTML: &str = include_str!("../static/index.html");
 const WORKLET_JS: &str = include_str!("../static/worklet.js");
 
-/// Runs the server forever on its own thread; errors are reported into `shared.error`.
+/// Runs the servers forever on their own thread; errors are reported into `shared.error`.
 pub fn spawn(shared: Arc<Shared>, port: u16, ips: Vec<IpAddr>) {
     std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
@@ -37,89 +42,125 @@ pub fn spawn(shared: Arc<Shared>, port: u16, ips: Vec<IpAddr>) {
 
 type Peer = ConnectInfo<SocketAddr>;
 
-async fn run(shared: Arc<Shared>, port: u16, ips: Vec<IpAddr>) -> Result<()> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let (cert, key) = load_or_make_cert(&ips)?;
-    let tls = RustlsConfig::from_pem(cert, key).await?;
+/// The phone's address: Cloudflare passes it in a header; otherwise the TCP peer.
+fn client_ip(headers: &HeaderMap, peer: SocketAddr) -> String {
+    headers
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| format!("{s} (via Cloudflare)"))
+        .unwrap_or_else(|| peer.ip().to_string())
+}
 
-    let app = Router::new()
+/// Routes for the phone page, mounted at `base` ("" or "/<token>").
+fn phone_routes(base: &str) -> Router<Arc<Shared>> {
+    let r = Router::new()
         .route(
-            "/",
-            get(|State(s): State<Arc<Shared>>, ConnectInfo(a): Peer| async move {
-                s.note(a.ip().to_string(), "opened the page (waiting for Start mic)");
+            &format!("{base}/"),
+            get(|State(s): State<Arc<Shared>>, ConnectInfo(a): Peer, h: HeaderMap| async move {
+                s.note(client_ip(&h, a), "opened the page (waiting for Start mic)");
                 Html(INDEX_HTML)
             }),
         )
         .route(
-            "/event",
-            post(|State(s): State<Arc<Shared>>, ConnectInfo(a): Peer, body: String| async move {
-                s.note(a.ip().to_string(), body.chars().take(200).collect::<String>());
+            &format!("{base}/event"),
+            post(|State(s): State<Arc<Shared>>, ConnectInfo(a): Peer, h: HeaderMap, body: String| async move {
+                s.note(client_ip(&h, a), body.chars().take(200).collect::<String>());
             }),
         )
         .route(
-            "/worklet.js",
+            &format!("{base}/worklet.js"),
             get(|| async { ([("content-type", "application/javascript")], WORKLET_JS) }),
         )
-        .route("/audio", post(audio))
-        .with_state(shared.clone());
-    let shared2 = shared;
+        .route(&format!("{base}/audio"), post(audio))
+        .route(&format!("{base}/ws"), get(ws_handler));
+    if base.is_empty() {
+        r
+    } else {
+        // The page uses relative URLs, so it must be loaded with the trailing slash.
+        let to = format!("{base}/");
+        r.route(base, get(move || async move { Redirect::permanent(&to) }))
+    }
+}
 
-    // Plain-HTTP test page on port 8080: no certificate involved, so if the phone can
-    // open this but not the HTTPS page, the network is fine and TLS is the problem.
-    let test_shared = shared2.clone();
+async fn run(shared: Arc<Shared>, port: u16, ips: Vec<IpAddr>) -> Result<()> {
+    // ---- tunnel side: plain HTTP on a private loopback port, behind the secret token ----
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    shared.tunnel_port.store(listener.local_addr()?.port() as u32, Ordering::SeqCst);
+    let tunnel_app = phone_routes(&format!("/{}", shared.token)).with_state(shared.clone());
     tokio::spawn(async move {
-        let app = Router::new()
-            .fallback(move |State(s): State<Arc<Shared>>, ConnectInfo(a): Peer, headers: axum::http::HeaderMap| async move {
-                s.note(a.ip().to_string(), "opened the plain test page (port 8080): network is OK");
-                let host = headers
-                    .get("host")
-                    .and_then(|h| h.to_str().ok())
-                    .map(|h| h.split(':').next().unwrap_or(h).to_string())
-                    .unwrap_or_default();
-                Html(format!(
-                    "<!DOCTYPE html><meta name=viewport content='width=device-width,initial-scale=1'>\
-                     <body style='font-family:system-ui;background:#111;color:#eee;text-align:center;padding:40px'>\
-                     <h1 style='color:#4d4'>Phone reached the PC</h1>\
-                     <p>The network works. Now open the mic page:</p>\
-                     <p><a style='color:#6af;font-size:22px' href='https://{host}:{port}/'>https://{host}:{port}</a></p>"
-                ))
-            })
-            .with_state(test_shared.clone());
-        match tokio::net::TcpListener::bind(("0.0.0.0", 8080)).await {
-            Ok(l) => {
-                let _ = axum::serve(l, app.into_make_service_with_connect_info::<SocketAddr>()).await;
-            }
-            Err(e) => test_shared.note("this PC".into(), format!("test page port 8080 unavailable: {e}")),
-        }
+        let _ = axum::serve(listener, tunnel_app.into_make_service_with_connect_info::<SocketAddr>()).await;
     });
 
+    // ---- LAN side: HTTPS with a self-signed certificate ----
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (cert, key) = load_or_make_cert(&ips)?;
+    let tls = RustlsConfig::from_pem(cert, key).await?;
+    let lan_app = phone_routes("").with_state(shared.clone());
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    let acceptor = LogAcceptor { inner: axum_server::tls_rustls::RustlsAcceptor::new(tls), shared: shared2 };
+    let acceptor = LogAcceptor { inner: axum_server::tls_rustls::RustlsAcceptor::new(tls), shared };
     axum_server::bind(addr)
         .acceptor(acceptor)
-        .serve(app.into_make_service_with_connect_info::<SocketAddr>())
+        .serve(lan_app.into_make_service_with_connect_info::<SocketAddr>())
         .await
         .map_err(|e| anyhow!("port {port}: {e}"))
 }
 
+/// Audio as one POST per batch (fallback when WebSockets are unavailable).
 async fn audio(
     State(shared): State<Arc<Shared>>,
     ConnectInfo(addr): Peer,
+    headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
     data: Bytes,
 ) {
     let sid = q.get("sid").cloned().unwrap_or_default();
     let rate: f64 = q.get("rate").and_then(|r| r.parse().ok()).unwrap_or(48000.0);
+    ingest(&shared, &client_ip(&headers, addr), &sid, rate, &data);
+}
 
+/// Audio as a continuous WebSocket stream: first a text message `{"rate":48000}`,
+/// then binary PCM chunks. Smoother than POSTs over the internet.
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(shared): State<Arc<Shared>>,
+    ConnectInfo(addr): Peer,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let ip = client_ip(&headers, addr);
+    ws.on_upgrade(move |mut socket: WebSocket| async move {
+        let sid = format!("ws-{}", crate::random_token());
+        let mut rate = 48000.0f64;
+        while let Some(Ok(msg)) = socket.recv().await {
+            match msg {
+                Message::Text(t) => {
+                    if let Some(r) = t
+                        .split("\"rate\":")
+                        .nth(1)
+                        .and_then(|s| s.trim_end_matches('}').trim().parse::<f64>().ok())
+                    {
+                        rate = r;
+                    }
+                }
+                Message::Binary(data) => ingest(&shared, &ip, &sid, rate, &data),
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+    })
+}
+
+/// Queue one chunk of 16-bit little-endian mono PCM from the phone.
+fn ingest(shared: &Shared, ip: &str, sid: &str, rate: f64, data: &[u8]) {
     {
         // Only one phone streams at a time; the newest session takes over.
         let mut cur = shared.session.lock().unwrap();
         if *cur != sid {
-            *cur = sid;
+            *cur = sid.to_string();
             for s in shared.sinks.lock().unwrap().iter() {
                 s.reset();
             }
-            shared.note(addr.ip().to_string(), "connected");
+            let how = if sid.starts_with("ws-") { "streaming" } else { "streaming (fallback mode)" };
+            shared.note(ip.to_string(), format!("connected, {how}"));
         }
     }
     *shared.last_packet.lock().unwrap() = Some(Instant::now());
@@ -138,7 +179,6 @@ async fn audio(
         s.push(&samples, rate);
     }
 }
-
 /// Keep the self-signed cert between runs so the phone only warns once.
 /// It is remade when this PC's IP addresses change or it is close to expiry.
 fn load_or_make_cert(ips: &[IpAddr]) -> Result<(Vec<u8>, Vec<u8>)> {

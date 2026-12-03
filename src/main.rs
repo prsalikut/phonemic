@@ -1,7 +1,8 @@
-//! phonemic: use your phone's microphone as a PC microphone over the LAN.
+//! phonemic: use your phone's microphone as a PC microphone.
 //!
-//! The phone opens an HTTPS page served by this app and streams its mic over a
-//! WebSocket. The app plays that audio into a virtual cable ("CABLE Input"),
+//! The phone opens a page served by this app (over a Cloudflare tunnel, or
+//! directly on the LAN) and streams its mic as small HTTPS POSTs. The app
+//! plays that audio into a virtual cable ("CABLE Input"),
 //! so other apps can pick "CABLE Output" as their microphone, and can also
 //! play it to your speakers/headphones so you can hear it.
 
@@ -9,6 +10,7 @@
 
 mod audio;
 mod server;
+mod tunnel;
 
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -32,6 +34,11 @@ pub struct Shared {
     pub error: Mutex<Option<String>>,
     /// Last thing we heard from a phone: (its IP, when, what happened).
     pub last_event: Mutex<Option<(String, Instant, String)>>,
+    /// Secret path segment for the public tunnel URL, so only someone with the
+    /// link (the QR code) can reach the page.
+    pub token: String,
+    /// Loopback port the tunnel forwards to (0 until the server is up).
+    pub tunnel_port: AtomicU32,
 }
 
 impl Shared {
@@ -50,6 +57,8 @@ fn main() -> eframe::Result {
         bytes: AtomicU64::new(0),
         error: Mutex::new(None),
         last_event: Mutex::new(None),
+        token: random_token(),
+        tunnel_port: AtomicU32::new(0),
     });
 
     let ips = lan_ips();
@@ -71,6 +80,18 @@ fn main() -> eframe::Result {
     )
 }
 
+pub fn random_token() -> String {
+    let mut b = [0u8; 12];
+    getrandom::fill(&mut b).expect("random token");
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Mode {
+    Internet,
+    Local,
+}
+
 /// LAN IPv4 addresses, most likely home-network address first.
 fn lan_ips() -> Vec<(String, IpAddr)> {
     let mut v: Vec<(String, IpAddr)> = local_ip_address::list_afinet_netifas()
@@ -85,6 +106,9 @@ fn lan_ips() -> Vec<(String, IpAddr)> {
         IpAddr::V4(v4) => {
             let o = v4.octets();
             match (o[0], o[1]) {
+                // iPhone Personal Hotspot (172.20.10.0/28): phone and PC talk directly,
+                // bypassing a router that blocks Wi-Fi devices from reaching the PC.
+                (172, 20) if o[2] == 10 => -1,
                 (192, 168) => 0,
                 (10, _) => 1,
                 (172, 16..=31) => 2,
@@ -101,6 +125,9 @@ fn lan_ips() -> Vec<(String, IpAddr)> {
 
 struct App {
     shared: Arc<Shared>,
+    mode: Mode,
+    tunnel: tunnel::Tunnel,
+    written_link: String,
     ips: Vec<(String, IpAddr)>,
     ip_idx: usize,
     devices: Vec<String>,
@@ -132,8 +159,21 @@ impl App {
             .filter(|d| *d != cable_choice)
             .or_else(|| devices.iter().find(|d| **d != cable_choice).cloned())
             .unwrap_or_default();
+        // Start the Cloudflare tunnel as soon as the local server has its port.
+        let tunnel = tunnel::Tunnel::new();
+        let start = Instant::now();
+        while shared.tunnel_port.load(Ordering::SeqCst) == 0 && start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let port = shared.tunnel_port.load(Ordering::SeqCst) as u16;
+        if port != 0 {
+            tunnel.start(port);
+        }
         let mut app = App {
             shared,
+            mode: Mode::Internet,
+            tunnel,
+            written_link: String::new(),
             ips,
             ip_idx: 0,
             devices,
@@ -200,6 +240,69 @@ impl App {
         self.apply_monitor();
     }
 
+    /// The Cloudflare tunnel part of the window.
+    fn internet_section(&mut self, ui: &mut egui::Ui) {
+        let port = self.shared.tunnel_port.load(Ordering::SeqCst) as u16;
+        match self.tunnel.state() {
+            tunnel::State::Ready(base) => {
+                let url = format!("{base}/{}/", self.shared.token);
+                if self.written_link != url {
+                    let _ = std::fs::write(tunnel::local_copy().with_file_name("link.txt"), &url);
+                    self.written_link = url.clone();
+                }
+                ui.vertical_centered(|ui| {
+                    draw_qr(ui, &url, 200.0);
+                    ui.label(RichText::new(&url).monospace().size(11.0));
+                    ui.horizontal(|ui| {
+                        ui.add_space((ui.available_width() - 150.0).max(0.0) / 2.0);
+                        if ui.button("Copy link").clicked() {
+                            ui.ctx().copy_text(url.clone());
+                        }
+                        if ui.button("New link").clicked() {
+                            self.tunnel.start(port);
+                        }
+                    });
+                });
+                ui.label(
+                    RichText::new(
+                        "Works over mobile data or any Wi-Fi. No certificate warning. Audio passes \
+                         through Cloudflare; the link is secret, so don't share it.",
+                    )
+                    .small()
+                    .weak(),
+                );
+            }
+            tunnel::State::Starting => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Creating your internet link via Cloudflare...");
+                });
+            }
+            tunnel::State::Downloading => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Downloading cloudflared...");
+                });
+            }
+            tunnel::State::Missing => {
+                ui.label(
+                    "The internet link needs Cloudflare's free tunnel program (cloudflared). \
+                     It is downloaded once from Cloudflare's official GitHub releases (~65 MB).",
+                );
+                if ui.button("Download cloudflared").clicked() && port != 0 {
+                    self.tunnel.download_and_start(port);
+                }
+            }
+            tunnel::State::Failed(e) => {
+                ui.colored_label(Color32::LIGHT_RED, format!("Internet link failed: {e}"));
+                ui.label(RichText::new("Check this PC's internet connection.").small().weak());
+                if ui.button("Retry").clicked() {
+                    self.tunnel.start(port);
+                }
+            }
+        }
+    }
+
     fn url(&self) -> String {
         match self.ips.get(self.ip_idx) {
             Some((_, ip)) => format!("https://{ip}:{PORT}"),
@@ -263,12 +366,18 @@ impl eframe::App for App {
                         None => {
                             ui.label(
                                 RichText::new(
-                                    "No phone has reached this PC yet. Open the address below on \
-                                     your phone (same Wi-Fi, not mobile data).",
+                                    "No phone has connected yet. Scan the QR code below with your phone.",
                                 )
                                 .weak(),
                             );
                         }
+                    }
+                }
+                if receiving {
+                    if let Some(o) = &self.cable {
+                        ui.label(
+                            RichText::new(format!("Smoothing buffer: {} ms", o.sink.buffer_ms())).small().weak(),
+                        );
                     }
                 }
                 if receiving && !self.listen {
@@ -287,6 +396,14 @@ impl eframe::App for App {
             ui.group(|ui| {
                 ui.set_width(ui.available_width());
                 ui.label(RichText::new("1. On your phone, scan or open:").strong());
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.mode, Mode::Internet, "Internet link (works anywhere)");
+                    ui.selectable_value(&mut self.mode, Mode::Local, "Same Wi-Fi");
+                });
+                if self.mode == Mode::Internet {
+                    self.internet_section(ui);
+                    return;
+                }
                 let url = self.url();
                 ui.vertical_centered(|ui| {
                     draw_qr(ui, &url, 180.0);

@@ -14,9 +14,22 @@ struct Resampler {
     pending: Vec<f32>,
 }
 
+
+/// Queue plus adaptive jitter buffer. After running dry, playback stays silent
+/// until `target` samples are queued again; every underrun raises `target`
+/// (up to 500 ms), and it creeps back down while delivery is steady. That keeps
+/// bursty internet delivery smooth while staying low-latency on a good link.
+struct Queue {
+    buf: VecDeque<f32>,
+    primed: bool,
+    target: usize,
+    /// Samples played since the last underrun.
+    steady: usize,
+}
+
 pub struct Sink {
     rate: u32,
-    queue: Mutex<VecDeque<f32>>,
+    queue: Mutex<Queue>,
     rs: Mutex<Resampler>,
     /// Volume as f32 bits, so the GUI can change it without locking.
     volume: std::sync::atomic::AtomicU32,
@@ -26,18 +39,40 @@ impl Sink {
     fn new(rate: u32) -> Self {
         Sink {
             rate,
-            queue: Mutex::new(VecDeque::with_capacity(rate as usize)),
+            queue: Mutex::new(Queue {
+                buf: VecDeque::with_capacity(rate as usize),
+                primed: false,
+                target: Self::min_target(rate),
+                steady: 0,
+            }),
             rs: Mutex::new(Resampler { pos: 0.0, pending: Vec::new() }),
             volume: std::sync::atomic::AtomicU32::new(1.0f32.to_bits()),
         }
+    }
+
+    fn min_target(rate: u32) -> usize {
+        rate as usize * 8 / 100 // 80 ms
+    }
+
+    fn max_target(&self) -> usize {
+        self.rate as usize / 2 // 500 ms
     }
 
     pub fn set_volume(&self, v: f32) {
         self.volume.store(v.to_bits(), std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Current jitter-buffer size in milliseconds (for the status display).
+    pub fn buffer_ms(&self) -> u32 {
+        (self.queue.lock().unwrap().target as u64 * 1000 / self.rate as u64) as u32
+    }
+
     pub fn reset(&self) {
-        self.queue.lock().unwrap().clear();
+        {
+            let mut q = self.queue.lock().unwrap();
+            q.buf.clear();
+            q.primed = false;
+        }
         let mut rs = self.rs.lock().unwrap();
         rs.pos = 0.0;
         rs.pending.clear();
@@ -60,21 +95,44 @@ impl Sink {
         rs.pos -= consumed as f64;
         drop(rs);
 
-        // Keep latency low: past 200 ms queued, drop down to 100 ms.
-        let max_queue = self.rate as usize / 5;
+        // Keep latency bounded: if far more than the target is queued (e.g. after a
+        // network stall delivered a big burst), skip ahead to the target.
         let mut q = self.queue.lock().unwrap();
-        q.extend(out);
-        if q.len() > max_queue {
-            let excess = q.len() - max_queue / 2;
-            q.drain(..excess);
+        q.buf.extend(out);
+        let limit = q.target + self.rate as usize * 4 / 10;
+        if q.buf.len() > limit {
+            let excess = q.buf.len() - q.target;
+            q.buf.drain(..excess);
         }
     }
 
     fn fill<T: Copy>(&self, out: &mut [T], channels: usize, conv: impl Fn(f32) -> T) {
         let vol = f32::from_bits(self.volume.load(std::sync::atomic::Ordering::Relaxed));
+        let (min_t, max_t) = (Self::min_target(self.rate), self.max_target());
         let mut q = self.queue.lock().unwrap();
         for frame in out.chunks_mut(channels) {
-            let s = (q.pop_front().unwrap_or(0.0) * vol).clamp(-1.0, 1.0);
+            if !q.primed && q.buf.len() >= q.target {
+                q.primed = true;
+            }
+            let raw = if q.primed { q.buf.pop_front() } else { None };
+            match raw {
+                Some(_) => {
+                    q.steady += 1;
+                    // Every 5 s without an underrun, shrink the buffer by 10 ms.
+                    if q.steady >= self.rate as usize * 5 {
+                        q.steady = 0;
+                        q.target = (q.target.saturating_sub(self.rate as usize / 100)).max(min_t);
+                    }
+                }
+                None if q.primed => {
+                    // Underrun while playing: wait for more next time (+60 ms).
+                    q.primed = false;
+                    q.steady = 0;
+                    q.target = (q.target + self.rate as usize * 6 / 100).min(max_t);
+                }
+                None => {}
+            }
+            let s = (raw.unwrap_or(0.0) * vol).clamp(-1.0, 1.0);
             let v = conv(s);
             for x in frame.iter_mut() {
                 *x = v;
@@ -82,7 +140,6 @@ impl Sink {
         }
     }
 }
-
 /// A running output stream. Dropping it stops the audio and unregisters the sink.
 pub struct Output {
     _stream: cpal::Stream,
