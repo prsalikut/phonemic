@@ -107,30 +107,51 @@ async fn audio(
     }
 }
 
-/// Keep the self-signed cert between runs so the phone only warns once,
-/// unless this PC's IP addresses changed.
+/// Keep the self-signed cert between runs so the phone only warns once.
+/// It is remade when this PC's IP addresses change or it is close to expiry.
 fn load_or_make_cert(ips: &[IpAddr]) -> Result<(Vec<u8>, Vec<u8>)> {
+    use time::{Duration, OffsetDateTime};
+
     let dir = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
         .join("phonemic");
     std::fs::create_dir_all(&dir)?;
-    let (cp, kp, sp) = (dir.join("cert.pem"), dir.join("key.pem"), dir.join("sans.txt"));
+    let (cp, kp, sp) = (dir.join("cert.pem"), dir.join("key.pem"), dir.join("cert-info.txt"));
 
     let mut sans = vec!["localhost".to_string(), "127.0.0.1".to_string()];
     sans.extend(ips.iter().map(|i| i.to_string()));
     let sans_line = sans.join(",");
+    let now = OffsetDateTime::now_utc();
 
-    if let (Ok(c), Ok(k), Ok(s)) = (std::fs::read(&cp), std::fs::read(&kp), std::fs::read_to_string(&sp)) {
-        if s == sans_line {
+    // cert-info.txt: "<sans>\n<expiry unix seconds>"
+    if let (Ok(c), Ok(k), Ok(info)) = (std::fs::read(&cp), std::fs::read(&kp), std::fs::read_to_string(&sp)) {
+        let mut lines = info.lines();
+        let same_sans = lines.next() == Some(sans_line.as_str());
+        let expires = lines.next().and_then(|l| l.parse::<i64>().ok()).unwrap_or(0);
+        if same_sans && expires - now.unix_timestamp() > 30 * 86400 {
             return Ok((c, k));
         }
     }
-    let cert = rcgen::generate_simple_self_signed(sans)?;
-    let c = cert.cert.pem().into_bytes();
-    let k = cert.key_pair.serialize_pem().into_bytes();
+
+    // Apple platforms reject server certs valid for more than 825 days or without
+    // the serverAuth extended key usage: Safari just drops the connection.
+    let mut params = rcgen::CertificateParams::new(sans)?;
+    params.not_before = now - Duration::days(1);
+    params.not_after = now + Duration::days(800);
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "Phone Mic (this PC)");
+    let key = rcgen::KeyPair::generate()?;
+    let expiry = params.not_after.unix_timestamp();
+    let cert = params.self_signed(&key)?;
+
+    let c = cert.pem().into_bytes();
+    let k = key.serialize_pem().into_bytes();
     std::fs::write(&cp, &c)?;
     std::fs::write(&kp, &k)?;
-    std::fs::write(&sp, sans_line)?;
+    std::fs::write(&sp, format!("{sans_line}\n{expiry}"))?;
     Ok((c, k))
 }
