@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Phone Mic</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; min-height: 100vh; display: flex; flex-direction: column; align-items: center;
+         justify-content: center; gap: 24px; font-family: system-ui, sans-serif; background: #111; color: #eee; }
+  button { width: 200px; height: 200px; border-radius: 50%; border: none; font-size: 22px; font-weight: 600;
+           background: #2a7; color: #fff; }
+  button.on { background: #c33; }
+  #meter { width: 260px; height: 12px; background: #333; border-radius: 6px; overflow: hidden; }
+  #level { height: 100%; width: 0; background: #4d4; transition: width 50ms linear; }
+  #status { opacity: .8; text-align: center; padding: 0 16px; }
+  label { display: flex; gap: 10px; align-items: center; }
+</style>
+</head>
+<body>
+  <button id="btn">Start mic</button>
+  <div id="meter"><div id="level"></div></div>
+  <label>Gain <input id="gain" type="range" min="0.5" max="4" step="0.1" value="1"> <span id="gv">1.0×</span></label>
+  <div id="status">Tap Start, then allow microphone access.</div>
+<script>
+const btn = document.getElementById('btn');
+const statusEl = document.getElementById('status');
+const level = document.getElementById('level');
+const gain = document.getElementById('gain');
+const gv = document.getElementById('gv');
+let ctx, ws, stream, node, wakeLock;
+
+function setStatus(t) { statusEl.textContent = t; }
+
+async function start() {
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }
+    });
+  } catch (e) {
+    setStatus('Mic access failed: ' + e.message + (window.isSecureContext ? '' : ' (page must be HTTPS)'));
+    return;
+  }
+  ctx = new AudioContext({ latencyHint: 'interactive' });
+  await ctx.audioWorklet.addModule('/worklet.js');
+  const src = ctx.createMediaStreamSource(stream);
+  node = new AudioWorkletNode(ctx, 'pcm-sender');
+  node.port.postMessage({ gain: parseFloat(gain.value) });
+
+  ws = new WebSocket(`wss://${location.host}/ws`);
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => {
+    ws.send(JSON.stringify({ rate: ctx.sampleRate }));
+    setStatus(`Streaming to PC at ${ctx.sampleRate} Hz. Keep this screen open.`);
+  };
+  ws.onclose = () => { if (ctx) { setStatus('Disconnected from PC.'); stop(); } };
+  ws.onerror = () => setStatus('Connection error.');
+
+  node.port.onmessage = (e) => {
+    level.style.width = Math.min(100, e.data.peak * 100) + '%';
+    if (ws.readyState === 1 && ws.bufferedAmount < 64000) ws.send(e.data.pcm);
+  };
+  src.connect(node);
+  // Worklet must be connected to the graph to run on some browsers; route through a muted gain.
+  const mute = ctx.createGain(); mute.gain.value = 0;
+  node.connect(mute).connect(ctx.destination);
+
+  try { wakeLock = await navigator.wakeLock?.request('screen'); } catch {}
+  btn.textContent = 'Stop'; btn.classList.add('on');
+}
+
+function stop() {
+  const c = ctx; ctx = null;
+  ws && ws.readyState <= 1 && ws.close();
+  stream && stream.getTracks().forEach(t => t.stop());
+  c && c.close();
+  wakeLock && wakeLock.release().catch(() => {});
+  level.style.width = '0';
+  btn.textContent = 'Start mic'; btn.classList.remove('on');
+}
+
+btn.onclick = () => ctx ? (stop(), setStatus('Stopped.')) : start();
+gain.oninput = () => {
+  gv.textContent = parseFloat(gain.value).toFixed(1) + '×';
+  node && node.port.postMessage({ gain: parseFloat(gain.value) });
+};
+</script>
+</body>
+</html>
