@@ -61,10 +61,13 @@ async fn run(shared: Arc<Shared>, port: u16, ips: Vec<IpAddr>) -> Result<()> {
             get(|| async { ([("content-type", "application/javascript")], WORKLET_JS) }),
         )
         .route("/audio", post(audio))
-        .with_state(shared);
+        .with_state(shared.clone());
+    let shared2 = shared;
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    axum_server::bind_rustls(addr, tls)
+    let acceptor = LogAcceptor { inner: axum_server::tls_rustls::RustlsAcceptor::new(tls), shared: shared2 };
+    axum_server::bind(addr)
+        .acceptor(acceptor)
         .serve(app.into_make_service_with_connect_info::<SocketAddr>())
         .await
         .map_err(|e| anyhow!("port {port}: {e}"))
@@ -154,4 +157,47 @@ fn load_or_make_cert(ips: &[IpAddr]) -> Result<(Vec<u8>, Vec<u8>)> {
     std::fs::write(&kp, &k)?;
     std::fs::write(&sp, format!("{sans_line}\n{expiry}"))?;
     Ok((c, k))
+}
+
+/// Wraps the TLS acceptor to report every incoming connection and any TLS
+/// failure in the app window, so network vs. certificate problems are visible.
+#[derive(Clone)]
+struct LogAcceptor {
+    inner: axum_server::tls_rustls::RustlsAcceptor,
+    shared: Arc<Shared>,
+}
+
+impl<S: Send + 'static> axum_server::accept::Accept<tokio::net::TcpStream, S> for LogAcceptor {
+    type Stream = <axum_server::tls_rustls::RustlsAcceptor as axum_server::accept::Accept<
+        tokio::net::TcpStream,
+        S,
+    >>::Stream;
+    type Service = S;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::io::Result<(Self::Stream, S)>> + Send>,
+    >;
+
+    fn accept(&self, stream: tokio::net::TcpStream, service: S) -> Self::Future {
+        let ip = stream.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default();
+        let shared = self.shared.clone();
+        let loopback = ip.starts_with("127.");
+        if !loopback {
+            shared.note(ip.clone(), "reached this PC, setting up secure connection...");
+        }
+        let fut = self.inner.accept(stream, service);
+        Box::pin(async move {
+            match fut.await {
+                Ok(x) => {
+                    if !loopback {
+                        shared.note(ip, "secure connection OK");
+                    }
+                    Ok(x)
+                }
+                Err(e) => {
+                    shared.note(ip, format!("secure connection FAILED: {e}"));
+                    Err(e)
+                }
+            }
+        })
+    }
 }
