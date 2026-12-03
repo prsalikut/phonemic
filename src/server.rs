@@ -64,6 +64,35 @@ async fn run(shared: Arc<Shared>, port: u16, ips: Vec<IpAddr>) -> Result<()> {
         .with_state(shared.clone());
     let shared2 = shared;
 
+    // Plain-HTTP test page on port 8080: no certificate involved, so if the phone can
+    // open this but not the HTTPS page, the network is fine and TLS is the problem.
+    let test_shared = shared2.clone();
+    tokio::spawn(async move {
+        let app = Router::new()
+            .fallback(move |State(s): State<Arc<Shared>>, ConnectInfo(a): Peer, headers: axum::http::HeaderMap| async move {
+                s.note(a.ip().to_string(), "opened the plain test page (port 8080): network is OK");
+                let host = headers
+                    .get("host")
+                    .and_then(|h| h.to_str().ok())
+                    .map(|h| h.split(':').next().unwrap_or(h).to_string())
+                    .unwrap_or_default();
+                Html(format!(
+                    "<!DOCTYPE html><meta name=viewport content='width=device-width,initial-scale=1'>\
+                     <body style='font-family:system-ui;background:#111;color:#eee;text-align:center;padding:40px'>\
+                     <h1 style='color:#4d4'>Phone reached the PC</h1>\
+                     <p>The network works. Now open the mic page:</p>\
+                     <p><a style='color:#6af;font-size:22px' href='https://{host}:{port}/'>https://{host}:{port}</a></p>"
+                ))
+            })
+            .with_state(test_shared.clone());
+        match tokio::net::TcpListener::bind(("0.0.0.0", 8080)).await {
+            Ok(l) => {
+                let _ = axum::serve(l, app.into_make_service_with_connect_info::<SocketAddr>()).await;
+            }
+            Err(e) => test_shared.note("this PC".into(), format!("test page port 8080 unavailable: {e}")),
+        }
+    });
+
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     let acceptor = LogAcceptor { inner: axum_server::tls_rustls::RustlsAcceptor::new(tls), shared: shared2 };
     axum_server::bind(addr)
