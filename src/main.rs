@@ -1,264 +1,389 @@
-//! phonemic — use your phone's microphone as a PC microphone over the LAN.
+//! phonemic: use your phone's microphone as a PC microphone over the LAN.
 //!
-//! The PC runs an HTTPS + WebSocket server. The phone opens the page in its
-//! browser, grants mic access, and streams 16-bit PCM over the WebSocket.
-//! The PC plays that audio into an output device — by default the
-//! "CABLE Input" of VB-Audio Virtual Cable — so any app can pick
-//! "CABLE Output" as its microphone.
-//!
-//! Usage: phonemic [--port 8443] [--device "CABLE Input"] [--list]
+//! The phone opens an HTTPS page served by this app and streams its mic over a
+//! WebSocket. The app plays that audio into a virtual cable ("CABLE Input"),
+//! so other apps can pick "CABLE Output" as their microphone, and can also
+//! play it to your speakers/headphones so you can hear it.
 
-use std::collections::VecDeque;
-use std::net::SocketAddr;
+#![windows_subsystem = "windows"]
+
+mod audio;
+mod server;
+
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, Context, Result};
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
-use axum::response::{Html, IntoResponse};
-use axum::routing::get;
-use axum::Router;
-use axum_server::tls_rustls::RustlsConfig;
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use eframe::egui::{self, Color32, RichText};
 
-const INDEX_HTML: &str = include_str!("../static/index.html");
-const WORKLET_JS: &str = include_str!("../static/worklet.js");
+pub const PORT: u16 = 8443;
 
-/// Mono samples waiting to be played, already at the output device's rate.
-struct Shared {
-    buf: Mutex<VecDeque<f32>>,
-    out_rate: u32,
-    /// Only one phone streams at a time; a new connection replaces the old one.
-    generation: Mutex<u64>,
+/// State shared between the GUI, the server and the audio callbacks.
+pub struct Shared {
+    pub sinks: Mutex<Vec<Arc<audio::Sink>>>,
+    pub connected: AtomicBool,
+    pub phone_rate: AtomicU32,
+    /// Highest |sample| since the GUI last looked, as f32 bits.
+    pub peak: AtomicU32,
+    pub bytes: AtomicU64,
+    pub generation: AtomicU64,
+    pub error: Mutex<Option<String>>,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().collect();
-    let mut port: u16 = 8443;
-    let mut device_name = String::from("CABLE Input");
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--port" | "-p" => {
-                port = args.get(i + 1).context("--port needs a value")?.parse()?;
-                i += 1;
-            }
-            "--device" | "-d" => {
-                device_name = args.get(i + 1).context("--device needs a value")?.clone();
-                i += 1;
-            }
-            "--list" | "-l" => {
-                list_devices()?;
-                return Ok(());
-            }
-            "--help" | "-h" => {
-                println!("phonemic [--port 8443] [--device \"CABLE Input\"] [--list]");
-                return Ok(());
-            }
-            other => return Err(anyhow!("unknown argument: {other}")),
-        }
-        i += 1;
-    }
-
-    // ---- audio output ----
-    let host = cpal::default_host();
-    let device = pick_device(&host, &device_name)?;
-    let dev_label = device.name().unwrap_or_else(|_| "?".into());
-    let config = device.default_output_config()?;
-    let out_rate = config.sample_rate().0;
-    let channels = config.channels() as usize;
-
+fn main() -> eframe::Result {
     let shared = Arc::new(Shared {
-        buf: Mutex::new(VecDeque::with_capacity(out_rate as usize)),
-        out_rate,
-        generation: Mutex::new(0),
+        sinks: Mutex::new(Vec::new()),
+        connected: AtomicBool::new(false),
+        phone_rate: AtomicU32::new(0),
+        peak: AtomicU32::new(0),
+        bytes: AtomicU64::new(0),
+        generation: AtomicU64::new(0),
+        error: Mutex::new(None),
     });
 
-    let stream = build_output_stream(&device, &config, channels, shared.clone())?;
-    stream.play()?;
+    let ips = lan_ips();
+    server::spawn(shared.clone(), PORT, ips.iter().map(|(_, ip)| *ip).collect());
 
-    // ---- TLS (self-signed; browsers need HTTPS for mic access) ----
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .map_err(|_| anyhow!("failed to install rustls crypto provider"))?;
-
-    let lan_ip = local_ip_address::local_ip().ok();
-    let mut sans = vec!["localhost".to_string(), "127.0.0.1".to_string()];
-    if let Some(ip) = lan_ip {
-        sans.push(ip.to_string());
-    }
-    let cert = rcgen::generate_simple_self_signed(sans)?;
-    let tls = RustlsConfig::from_pem(
-        cert.cert.pem().into_bytes(),
-        cert.key_pair.serialize_pem().into_bytes(),
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Phone Mic")
+            .with_inner_size([440.0, 700.0])
+            .with_min_inner_size([380.0, 560.0])
+            // cpal (WASAPI) needs COM in multithreaded mode; OLE drag-and-drop would claim STA.
+            .with_drag_and_drop(false),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Phone Mic",
+        options,
+        Box::new(move |_cc| Ok(Box::new(App::new(shared, ips)))),
     )
-    .await?;
-
-    let app = Router::new()
-        .route("/", get(|| async { Html(INDEX_HTML) }))
-        .route(
-            "/worklet.js",
-            get(|| async { ([("content-type", "application/javascript")], WORKLET_JS) }),
-        )
-        .route("/ws", get(ws_handler))
-        .with_state(shared);
-
-    println!("phonemic running");
-    println!("  output device : {dev_label} ({out_rate} Hz, {channels} ch)");
-    match lan_ip {
-        Some(ip) => println!("  on your phone : https://{ip}:{port}"),
-        None => println!("  on your phone : https://<this-pc-ip>:{port}"),
-    }
-    println!("  (accept the certificate warning - it's a self-signed cert made just now)");
-    if dev_label.to_lowercase().contains("cable input") {
-        println!("  in apps, choose \"CABLE Output\" as the microphone");
-    }
-    println!("Press Ctrl+C to stop.");
-
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
-    axum_server::bind_rustls(addr, tls)
-        .serve(app.into_make_service())
-        .await?;
-    drop(stream);
-    Ok(())
 }
 
-fn list_devices() -> Result<()> {
-    let host = cpal::default_host();
-    println!("Output devices:");
-    for d in host.output_devices()? {
-        println!("  {}", d.name().unwrap_or_default());
-    }
-    Ok(())
-}
-
-fn pick_device(host: &cpal::Host, wanted: &str) -> Result<cpal::Device> {
-    let wanted_lc = wanted.to_lowercase();
-    for d in host.output_devices()? {
-        if let Ok(name) = d.name() {
-            if name.to_lowercase().contains(&wanted_lc) {
-                return Ok(d);
+/// LAN IPv4 addresses, most likely home-network address first.
+fn lan_ips() -> Vec<(String, IpAddr)> {
+    let mut v: Vec<(String, IpAddr)> = local_ip_address::list_afinet_netifas()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, ip)| match ip {
+            IpAddr::V4(v4) => !v4.is_loopback() && !v4.is_link_local(),
+            _ => false,
+        })
+        .collect();
+    let rank = |ip: &IpAddr| match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            match (o[0], o[1]) {
+                (192, 168) => 0,
+                (10, _) => 1,
+                (172, 16..=31) => 2,
+                (100, 64..=127) => 4, // Tailscale / CGNAT
+                _ => 3,
             }
         }
-    }
-    eprintln!(
-        "warning: no output device matching \"{wanted}\"; using the default speakers \
-         (install VB-Audio Virtual Cable to use this as a mic in other apps)"
-    );
-    host.default_output_device()
-        .ok_or_else(|| anyhow!("no output device available"))
+        _ => 5,
+    };
+    v.sort_by_key(|(_, ip)| rank(ip));
+    v.dedup_by_key(|(_, ip)| *ip);
+    v
 }
 
-fn build_output_stream(
-    device: &cpal::Device,
-    config: &cpal::SupportedStreamConfig,
-    channels: usize,
+struct App {
     shared: Arc<Shared>,
-) -> Result<cpal::Stream> {
-    let err_fn = |e| eprintln!("audio stream error: {e}");
-    let cfg: cpal::StreamConfig = config.clone().into();
-    let stream = match config.sample_format() {
-        cpal::SampleFormat::F32 => device.build_output_stream(
-            &cfg,
-            move |out: &mut [f32], _| fill(out, channels, &shared, |s| s),
-            err_fn,
-            None,
-        )?,
-        cpal::SampleFormat::I16 => device.build_output_stream(
-            &cfg,
-            move |out: &mut [i16], _| fill(out, channels, &shared, |s| (s * 32767.0) as i16),
-            err_fn,
-            None,
-        )?,
-        cpal::SampleFormat::U16 => device.build_output_stream(
-            &cfg,
-            move |out: &mut [u16], _| {
-                fill(out, channels, &shared, |s| ((s * 32767.0) + 32768.0) as u16)
-            },
-            err_fn,
-            None,
-        )?,
-        f => return Err(anyhow!("unsupported sample format {f:?}")),
-    };
-    Ok(stream)
+    ips: Vec<(String, IpAddr)>,
+    ip_idx: usize,
+    devices: Vec<String>,
+
+    cable: Option<audio::Output>,
+    cable_choice: String,
+
+    listen: bool,
+    listen_choice: String,
+    listen_volume: f32,
+    monitor: Option<audio::Output>,
+
+    level: f32,
+    last_bytes: u64,
+    rate_kbps: f32,
+    last_tick: Instant,
+    audio_error: Option<String>,
 }
 
-fn fill<T: Copy>(out: &mut [T], channels: usize, shared: &Shared, conv: impl Fn(f32) -> T) {
-    let mut buf = shared.buf.lock().unwrap();
-    for frame in out.chunks_mut(channels) {
-        let s = buf.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
-        let v = conv(s);
-        for x in frame.iter_mut() {
-            *x = v;
+impl App {
+    fn new(shared: Arc<Shared>, ips: Vec<(String, IpAddr)>) -> Self {
+        let devices = audio::output_device_names();
+        let cable_choice = devices
+            .iter()
+            .find(|d| d.to_lowercase().starts_with("cable input"))
+            .cloned()
+            .unwrap_or_default();
+        let listen_choice = audio::default_output_name()
+            .filter(|d| *d != cable_choice)
+            .or_else(|| devices.iter().find(|d| **d != cable_choice).cloned())
+            .unwrap_or_default();
+        let mut app = App {
+            shared,
+            ips,
+            ip_idx: 0,
+            devices,
+            cable: None,
+            cable_choice,
+            listen: false,
+            listen_choice,
+            listen_volume: 1.0,
+            monitor: None,
+            level: 0.0,
+            last_bytes: 0,
+            rate_kbps: 0.0,
+            last_tick: Instant::now(),
+            audio_error: None,
+        };
+        app.apply_cable();
+        app
+    }
+
+    fn apply_cable(&mut self) {
+        self.cable = None;
+        if self.cable_choice.is_empty() {
+            return;
+        }
+        match audio::open_output(&self.cable_choice, self.shared.clone()) {
+            Ok(o) => self.cable = Some(o),
+            Err(e) => self.audio_error = Some(format!("{}: {e}", self.cable_choice)),
+        }
+    }
+
+    fn apply_monitor(&mut self) {
+        self.monitor = None;
+        if !self.listen || self.listen_choice.is_empty() {
+            return;
+        }
+        match audio::open_output(&self.listen_choice, self.shared.clone()) {
+            Ok(o) => {
+                o.sink.set_volume(self.listen_volume);
+                self.monitor = Some(o);
+            }
+            Err(e) => self.audio_error = Some(format!("{}: {e}", self.listen_choice)),
+        }
+    }
+
+    /// Re-scan devices; fill in any empty choice and reopen outputs.
+    fn refresh_devices(&mut self) {
+        self.devices = audio::output_device_names();
+        self.audio_error = None;
+        if self.cable_choice.is_empty() || !self.devices.contains(&self.cable_choice) {
+            self.cable_choice = self
+                .devices
+                .iter()
+                .find(|d| d.to_lowercase().starts_with("cable input"))
+                .cloned()
+                .unwrap_or_default();
+        }
+        if self.listen_choice.is_empty() || !self.devices.contains(&self.listen_choice) {
+            self.listen_choice = audio::default_output_name()
+                .filter(|d| *d != self.cable_choice)
+                .or_else(|| self.devices.iter().find(|d| **d != self.cable_choice).cloned())
+                .unwrap_or_default();
+        }
+        self.apply_cable();
+        self.apply_monitor();
+    }
+
+    fn url(&self) -> String {
+        match self.ips.get(self.ip_idx) {
+            Some((_, ip)) => format!("https://{ip}:{PORT}"),
+            None => format!("https://<this-pc-ip>:{PORT}"),
         }
     }
 }
 
-async fn ws_handler(ws: WebSocketUpgrade, State(shared): State<Arc<Shared>>) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_socket(socket, shared))
-}
-
-async fn handle_socket(mut socket: WebSocket, shared: Arc<Shared>) {
-    let my_gen = {
-        let mut g = shared.generation.lock().unwrap();
-        *g += 1;
-        *g
-    };
-    shared.buf.lock().unwrap().clear();
-    println!("phone connected");
-
-    let out_rate = shared.out_rate as f64;
-    let mut in_rate = 48000.0f64;
-    // Linear resampler state.
-    let mut pos = 0.0f64; // fractional read position into `pending`
-    let mut pending: Vec<f32> = Vec::new();
-    // Keep latency low: if more than this many samples are queued, drop the oldest.
-    let max_queue = (shared.out_rate as usize) / 5; // 200 ms
-
-    while let Some(Ok(msg)) = socket.recv().await {
-        if *shared.generation.lock().unwrap() != my_gen {
-            break; // a newer phone connection took over
+impl eframe::App for App {
+    fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = root.ctx().clone();
+        // ---- stats ----
+        let peak = f32::from_bits(self.shared.peak.swap(0, Ordering::Relaxed));
+        self.level = peak.max(self.level * 0.85);
+        let dt = self.last_tick.elapsed().as_secs_f32();
+        if dt >= 1.0 {
+            let b = self.shared.bytes.load(Ordering::Relaxed);
+            self.rate_kbps = (b - self.last_bytes) as f32 * 8.0 / 1000.0 / dt;
+            self.last_bytes = b;
+            self.last_tick = Instant::now();
         }
-        match msg {
-            Message::Text(t) => {
-                // {"rate":48000}
-                if let Some(r) = t
-                    .split("\"rate\":")
-                    .nth(1)
-                    .and_then(|s| s.trim_end_matches('}').trim().parse::<f64>().ok())
-                {
-                    in_rate = r;
-                    println!("  phone sample rate: {r} Hz");
-                }
+        let connected = self.shared.connected.load(Ordering::Relaxed);
+        let receiving = connected && self.rate_kbps > 50.0;
+
+        egui::CentralPanel::default().show(root, |ui| {
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.heading("Phone Mic");
+
+            if let Some(err) = self.shared.error.lock().unwrap().clone() {
+                ui.colored_label(Color32::LIGHT_RED, err);
             }
-            Message::Binary(data) => {
-                pending.extend(
-                    data.chunks_exact(2)
-                        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0),
+            if let Some(err) = &self.audio_error {
+                ui.colored_label(Color32::LIGHT_RED, format!("Audio: {err}"));
+            }
+
+            // ---- status ----
+            ui.group(|ui| {
+                ui.set_width(ui.available_width());
+                let (text, color) = if receiving {
+                    (
+                        format!(
+                            "Receiving audio from phone ({} Hz)",
+                            self.shared.phone_rate.load(Ordering::Relaxed)
+                        ),
+                        Color32::from_rgb(80, 200, 120),
+                    )
+                } else if connected {
+                    ("Phone connected, waiting for audio...".to_string(), Color32::YELLOW)
+                } else {
+                    ("Waiting for phone to connect".to_string(), Color32::GRAY)
+                };
+                ui.label(RichText::new(text).color(color).strong().size(16.0));
+                let bar = egui::ProgressBar::new(self.level.min(1.0))
+                    .desired_height(14.0)
+                    .fill(if self.level > 0.9 { Color32::RED } else { Color32::from_rgb(80, 200, 120) });
+                ui.add(bar);
+            });
+
+            // ---- phone connection ----
+            ui.group(|ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("1. On your phone, scan or open:").strong());
+                let url = self.url();
+                ui.vertical_centered(|ui| {
+                    draw_qr(ui, &url, 180.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space((ui.available_width() - 260.0).max(0.0) / 2.0);
+                        ui.label(RichText::new(&url).monospace().size(15.0));
+                        if ui.small_button("Copy").clicked() {
+                            ui.ctx().copy_text(url.clone());
+                        }
+                    });
+                });
+                if self.ips.len() > 1 {
+                    egui::ComboBox::from_label("Network")
+                        .selected_text(format!("{} ({})", self.ips[self.ip_idx].1, self.ips[self.ip_idx].0))
+                        .show_ui(ui, |ui| {
+                            for (i, (name, ip)) in self.ips.iter().enumerate() {
+                                ui.selectable_value(&mut self.ip_idx, i, format!("{ip} ({name})"));
+                            }
+                        });
+                }
+                ui.label(
+                    RichText::new(
+                        "Same Wi-Fi as this PC. Accept the certificate warning \
+                         (Advanced > Proceed), tap Start mic, allow the microphone.",
+                    )
+                    .small()
+                    .weak(),
                 );
-                let step = in_rate / out_rate;
-                let mut out = Vec::with_capacity((pending.len() as f64 / step) as usize + 1);
-                while pos + 1.0 < pending.len() as f64 {
-                    let i = pos as usize;
-                    let f = (pos - i as f64) as f32;
-                    out.push(pending[i] * (1.0 - f) + pending[i + 1] * f);
-                    pos += step;
-                }
-                let consumed = pos as usize;
-                pending.drain(..consumed);
-                pos -= consumed as f64;
+            });
 
-                let mut buf = shared.buf.lock().unwrap();
-                buf.extend(out);
-                if buf.len() > max_queue {
-                    let excess = buf.len() - max_queue / 2;
-                    buf.drain(..excess);
+            // ---- virtual mic output ----
+            ui.group(|ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("2. Send to virtual mic").strong());
+                let before = self.cable_choice.clone();
+                device_combo(ui, "cable", &mut self.cable_choice, &self.devices, true);
+                if self.cable_choice != before {
+                    self.audio_error = None;
+                    self.apply_cable();
                 }
+                if self.cable_choice.to_lowercase().starts_with("cable input") {
+                    ui.label(
+                        RichText::new("In Discord / OBS / Zoom, choose \"CABLE Output\" as your microphone.")
+                            .color(Color32::from_rgb(120, 180, 255)),
+                    );
+                } else if !self.devices.iter().any(|d| d.to_lowercase().starts_with("cable input")) {
+                    ui.colored_label(
+                        Color32::YELLOW,
+                        "VB-Audio Virtual Cable not found (or disabled). Install it to use the phone as a mic in other apps:",
+                    );
+                    ui.hyperlink("https://vb-audio.com/Cable/");
+                }
+            });
+
+            // ---- monitor ----
+            ui.group(|ui| {
+                ui.set_width(ui.available_width());
+                let mut changed = ui
+                    .checkbox(&mut self.listen, RichText::new("3. Listen (hear the phone mic on this PC)").strong())
+                    .changed();
+                ui.add_enabled_ui(self.listen, |ui| {
+                    let before = self.listen_choice.clone();
+                    device_combo(ui, "listen", &mut self.listen_choice, &self.devices, false);
+                    changed |= self.listen_choice != before;
+                    if ui
+                        .add(egui::Slider::new(&mut self.listen_volume, 0.0..=2.0).text("Volume"))
+                        .changed()
+                    {
+                        if let Some(m) = &self.monitor {
+                            m.sink.set_volume(self.listen_volume);
+                        }
+                    }
+                });
+                if changed {
+                    self.audio_error = None;
+                    self.apply_monitor();
+                }
+                if self.listen_choice.is_empty() {
+                    ui.colored_label(
+                        Color32::YELLOW,
+                        "No speakers or headphones found. Connect headphones (or enable your \
+                         speakers in Windows Sound settings), then click Refresh devices.",
+                    );
+                }
+                ui.label(
+                    RichText::new("Use headphones, or the phone will hear its own sound (feedback).")
+                        .small()
+                        .weak(),
+                );
+            });
+
+            if ui.button("Refresh devices").clicked() {
+                self.refresh_devices();
             }
-            Message::Close(_) => break,
-            _ => {}
+        });
+
+        ctx.request_repaint_after(Duration::from_millis(40));
+    }
+}
+
+fn device_combo(ui: &mut egui::Ui, id: &str, choice: &mut String, devices: &[String], allow_none: bool) {
+    let shown = if choice.is_empty() { "(none)".to_string() } else { choice.clone() };
+    egui::ComboBox::from_id_salt(id)
+        .width(ui.available_width() - 10.0)
+        .selected_text(shown)
+        .show_ui(ui, |ui| {
+            if allow_none {
+                ui.selectable_value(choice, String::new(), "(none)");
+            }
+            for d in devices {
+                ui.selectable_value(choice, d.clone(), d);
+            }
+        });
+}
+
+fn draw_qr(ui: &mut egui::Ui, text: &str, size: f32) {
+    let Ok(code) = qrcode::QrCode::new(text.as_bytes()) else { return };
+    let w = code.width();
+    let colors = code.to_colors();
+    let quiet = 2;
+    let cells = w + quiet * 2;
+    let cell = (size / cells as f32).floor();
+    let total = cell * cells as f32;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(total, total), egui::Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, 4.0, Color32::WHITE);
+    for y in 0..w {
+        for x in 0..w {
+            if colors[y * w + x] == qrcode::Color::Dark {
+                let min = rect.min + egui::vec2((x + quiet) as f32 * cell, (y + quiet) as f32 * cell);
+                p.rect_filled(egui::Rect::from_min_size(min, egui::vec2(cell, cell)), 0.0, Color32::BLACK);
+            }
         }
     }
-    println!("phone disconnected");
 }

@@ -47,14 +47,7 @@ async function start() {
   node = new AudioWorkletNode(ctx, 'pcm-sender');
   node.port.postMessage({ gain: parseFloat(gain.value) });
 
-  ws = new WebSocket(`wss://${location.host}/ws`);
-  ws.binaryType = 'arraybuffer';
-  ws.onopen = () => {
-    ws.send(JSON.stringify({ rate: ctx.sampleRate }));
-    setStatus(`Streaming to PC at ${ctx.sampleRate} Hz. Keep this screen open.`);
-  };
-  ws.onclose = () => { if (ctx) { setStatus('Disconnected from PC.'); stop(); } };
-  ws.onerror = () => setStatus('Connection error.');
+  connect();
 
   node.port.onmessage = (e) => {
     level.style.width = Math.min(100, e.data.peak * 100) + '%';
@@ -67,6 +60,21 @@ async function start() {
 
   try { wakeLock = await navigator.wakeLock?.request('screen'); } catch {}
   btn.textContent = 'Stop'; btn.classList.add('on');
+}
+
+// (Re)connect to the PC; retries automatically while the mic is on.
+function connect() {
+  ws = new WebSocket(`wss://${location.host}/ws`);
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => {
+    ws.send(JSON.stringify({ rate: ctx.sampleRate }));
+    setStatus(`Streaming to PC at ${ctx.sampleRate} Hz. Keep this screen open.`);
+  };
+  ws.onclose = () => {
+    if (!ctx) return;
+    setStatus('Lost connection to PC, reconnecting...');
+    setTimeout(() => ctx && connect(), 1500);
+  };
 }
 
 function stop() {

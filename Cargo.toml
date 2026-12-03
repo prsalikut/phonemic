@@ -1,7 +1,8 @@
 [package]
 name = "phonemic"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
+description = "Use your phone's microphone as a PC microphone over the LAN"
 
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
@@ -12,6 +13,8 @@ rcgen = "0.13"
 cpal = "0.16"
 local-ip-address = "0.6"
 anyhow = "1"
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow"] }
+qrcode = { version = "0.15", default-features = false }
 
 [profile.release]
 opt-level = 3
