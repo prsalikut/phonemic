@@ -28,58 +28,83 @@ const statusEl = document.getElementById('status');
 const level = document.getElementById('level');
 const gain = document.getElementById('gain');
 const gv = document.getElementById('gv');
-let ctx, ws, stream, node, wakeLock;
+let ctx, stream, node, wakeLock, sid;
+let queue = [], sending = false, failures = 0;
 
 function setStatus(t) { statusEl.textContent = t; }
+// Tell the PC app what happened, so problems show up in its window.
+function report(msg) { fetch('/event', { method: 'POST', body: msg }).catch(() => {}); }
+
+// Send queued PCM chunks to the PC in order, one request at a time.
+async function pump() {
+  if (sending || !queue.length || !ctx) return;
+  sending = true;
+  const chunks = queue; queue = [];
+  const total = chunks.reduce((n, c) => n + c.byteLength, 0);
+  const body = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) { body.set(new Uint8Array(c), off); off += c.byteLength; }
+  try {
+    const r = await fetch(`/audio?sid=${sid}&rate=${ctx.sampleRate}`, { method: 'POST', body });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    if (failures) setStatus(`Streaming to PC at ${ctx.sampleRate} Hz. Keep this screen open.`);
+    failures = 0;
+  } catch (e) {
+    if (++failures === 1 || failures % 20 === 0) setStatus("Can't reach the PC (is the app running?) - retrying...");
+  }
+  sending = false;
+  // Don't build up delay: if we fell behind by more than ~0.5 s, drop the backlog.
+  const queued = queue.reduce((n, c) => n + c.byteLength, 0) / 2;
+  if (ctx && queued > ctx.sampleRate / 2) queue = [];
+  pump();
+}
 
 async function start() {
+  try { await startInner(); }
+  catch (e) {
+    const msg = 'Start failed: ' + (e && e.message);
+    setStatus(msg); report(msg); stop();
+  }
+}
+
+async function startInner() {
+  if (!navigator.mediaDevices || !window.isSecureContext) {
+    throw new Error('this browser blocks the mic here (open the page with https://)');
+  }
   try {
     stream = await navigator.mediaDevices.getUserMedia({
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 }
     });
   } catch (e) {
-    setStatus('Mic access failed: ' + e.message + (window.isSecureContext ? '' : ' (page must be HTTPS)'));
-    return;
+    throw new Error('microphone permission: ' + e.name + ' ' + e.message);
   }
   ctx = new AudioContext({ latencyHint: 'interactive' });
+  if (ctx.state !== 'running') await ctx.resume();
+  if (!ctx.audioWorklet) throw new Error('this browser is too old (no AudioWorklet)');
   await ctx.audioWorklet.addModule('/worklet.js');
   const src = ctx.createMediaStreamSource(stream);
   node = new AudioWorkletNode(ctx, 'pcm-sender');
   node.port.postMessage({ gain: parseFloat(gain.value) });
-
-  connect();
+  sid = Math.random().toString(36).slice(2);
+  queue = []; failures = 0;
 
   node.port.onmessage = (e) => {
     level.style.width = Math.min(100, e.data.peak * 100) + '%';
-    if (ws.readyState === 1 && ws.bufferedAmount < 64000) ws.send(e.data.pcm);
+    queue.push(e.data.pcm);
+    pump();
   };
   src.connect(node);
-  // Worklet must be connected to the graph to run on some browsers; route through a muted gain.
+  // The worklet must be connected to the graph to run on some browsers; route through a muted gain.
   const mute = ctx.createGain(); mute.gain.value = 0;
   node.connect(mute).connect(ctx.destination);
 
   try { wakeLock = await navigator.wakeLock?.request('screen'); } catch {}
   btn.textContent = 'Stop'; btn.classList.add('on');
-}
-
-// (Re)connect to the PC; retries automatically while the mic is on.
-function connect() {
-  ws = new WebSocket(`wss://${location.host}/ws`);
-  ws.binaryType = 'arraybuffer';
-  ws.onopen = () => {
-    ws.send(JSON.stringify({ rate: ctx.sampleRate }));
-    setStatus(`Streaming to PC at ${ctx.sampleRate} Hz. Keep this screen open.`);
-  };
-  ws.onclose = () => {
-    if (!ctx) return;
-    setStatus('Lost connection to PC, reconnecting...');
-    setTimeout(() => ctx && connect(), 1500);
-  };
+  setStatus(`Streaming to PC at ${ctx.sampleRate} Hz. Keep this screen open.`);
 }
 
 function stop() {
-  const c = ctx; ctx = null;
-  ws && ws.readyState <= 1 && ws.close();
+  const c = ctx; ctx = null; queue = [];
   stream && stream.getTracks().forEach(t => t.stop());
   c && c.close();
   wakeLock && wakeLock.release().catch(() => {});
@@ -87,11 +112,15 @@ function stop() {
   btn.textContent = 'Start mic'; btn.classList.remove('on');
 }
 
-btn.onclick = () => ctx ? (stop(), setStatus('Stopped.')) : start();
+btn.onclick = () => ctx ? (stop(), setStatus('Stopped.'), report('stopped on the phone')) : start();
 gain.oninput = () => {
   gv.textContent = parseFloat(gain.value).toFixed(1) + '×';
   node && node.port.postMessage({ gain: parseFloat(gain.value) });
 };
+// iOS suspends audio when the screen locks or Safari is backgrounded; resume when back.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && ctx && ctx.state !== 'running') ctx.resume();
+});
 </script>
 </body>
 </html>

@@ -1,15 +1,22 @@
-//! HTTPS + WebSocket server the phone connects to.
+//! HTTPS server the phone connects to.
+//!
+//! Audio arrives as small HTTPS POSTs (`/audio?sid=..&rate=..`, body = 16-bit
+//! little-endian mono PCM) rather than a WebSocket: iPhone Safari refuses
+//! WebSockets to a self-signed certificate even after the user accepts the
+//! page's certificate warning, but same-origin fetch() works.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::{anyhow, Result};
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
-use axum::response::{Html, IntoResponse};
-use axum::routing::get;
+use axum::body::Bytes;
+use axum::extract::{ConnectInfo, Query, State};
+use axum::response::Html;
+use axum::routing::{get, post};
 use axum::Router;
 use axum_server::tls_rustls::RustlsConfig;
 
@@ -28,25 +35,76 @@ pub fn spawn(shared: Arc<Shared>, port: u16, ips: Vec<IpAddr>) {
     });
 }
 
+type Peer = ConnectInfo<SocketAddr>;
+
 async fn run(shared: Arc<Shared>, port: u16, ips: Vec<IpAddr>) -> Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let (cert, key) = load_or_make_cert(&ips)?;
     let tls = RustlsConfig::from_pem(cert, key).await?;
 
     let app = Router::new()
-        .route("/", get(|| async { Html(INDEX_HTML) }))
+        .route(
+            "/",
+            get(|State(s): State<Arc<Shared>>, ConnectInfo(a): Peer| async move {
+                s.note(a.ip().to_string(), "opened the page (waiting for Start mic)");
+                Html(INDEX_HTML)
+            }),
+        )
+        .route(
+            "/event",
+            post(|State(s): State<Arc<Shared>>, ConnectInfo(a): Peer, body: String| async move {
+                s.note(a.ip().to_string(), body.chars().take(200).collect::<String>());
+            }),
+        )
         .route(
             "/worklet.js",
             get(|| async { ([("content-type", "application/javascript")], WORKLET_JS) }),
         )
-        .route("/ws", get(ws_handler))
+        .route("/audio", post(audio))
         .with_state(shared);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     axum_server::bind_rustls(addr, tls)
-        .serve(app.into_make_service())
+        .serve(app.into_make_service_with_connect_info::<SocketAddr>())
         .await
         .map_err(|e| anyhow!("port {port}: {e}"))
+}
+
+async fn audio(
+    State(shared): State<Arc<Shared>>,
+    ConnectInfo(addr): Peer,
+    Query(q): Query<HashMap<String, String>>,
+    data: Bytes,
+) {
+    let sid = q.get("sid").cloned().unwrap_or_default();
+    let rate: f64 = q.get("rate").and_then(|r| r.parse().ok()).unwrap_or(48000.0);
+
+    {
+        // Only one phone streams at a time; the newest session takes over.
+        let mut cur = shared.session.lock().unwrap();
+        if *cur != sid {
+            *cur = sid;
+            for s in shared.sinks.lock().unwrap().iter() {
+                s.reset();
+            }
+            shared.note(addr.ip().to_string(), "connected");
+        }
+    }
+    *shared.last_packet.lock().unwrap() = Some(Instant::now());
+    shared.phone_rate.store(rate as u32, Ordering::Relaxed);
+
+    let samples: Vec<f32> = data
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+        .collect();
+    let peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    let prev = f32::from_bits(shared.peak.load(Ordering::Relaxed));
+    shared.peak.store(prev.max(peak).to_bits(), Ordering::Relaxed);
+    shared.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+    let sinks = shared.sinks.lock().unwrap().clone();
+    for s in sinks {
+        s.push(&samples, rate);
+    }
 }
 
 /// Keep the self-signed cert between runs so the phone only warns once,
@@ -75,56 +133,4 @@ fn load_or_make_cert(ips: &[IpAddr]) -> Result<(Vec<u8>, Vec<u8>)> {
     std::fs::write(&kp, &k)?;
     std::fs::write(&sp, sans_line)?;
     Ok((c, k))
-}
-
-async fn ws_handler(ws: WebSocketUpgrade, State(shared): State<Arc<Shared>>) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_socket(socket, shared))
-}
-
-async fn handle_socket(mut socket: WebSocket, shared: Arc<Shared>) {
-    // Only one phone streams at a time; a new connection replaces the old one.
-    let my_gen = shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
-    for s in shared.sinks.lock().unwrap().iter() {
-        s.reset();
-    }
-    shared.connected.store(true, Ordering::SeqCst);
-    let mut in_rate = 48000.0f64;
-
-    while let Some(Ok(msg)) = socket.recv().await {
-        if shared.generation.load(Ordering::SeqCst) != my_gen {
-            return; // a newer phone connection took over; it owns `connected`
-        }
-        match msg {
-            Message::Text(t) => {
-                // {"rate":48000}
-                if let Some(r) = t
-                    .split("\"rate\":")
-                    .nth(1)
-                    .and_then(|s| s.trim_end_matches('}').trim().parse::<f64>().ok())
-                {
-                    in_rate = r;
-                    shared.phone_rate.store(r as u32, Ordering::Relaxed);
-                }
-            }
-            Message::Binary(data) => {
-                let samples: Vec<f32> = data
-                    .chunks_exact(2)
-                    .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
-                    .collect();
-                let peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
-                let prev = f32::from_bits(shared.peak.load(Ordering::Relaxed));
-                shared.peak.store(prev.max(peak).to_bits(), Ordering::Relaxed);
-                shared.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
-                let sinks = shared.sinks.lock().unwrap().clone();
-                for s in sinks {
-                    s.push(&samples, in_rate);
-                }
-            }
-            Message::Close(_) => break,
-            _ => {}
-        }
-    }
-    if shared.generation.load(Ordering::SeqCst) == my_gen {
-        shared.connected.store(false, Ordering::SeqCst);
-    }
 }

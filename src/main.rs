@@ -11,7 +11,7 @@ mod audio;
 mod server;
 
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,24 +22,34 @@ pub const PORT: u16 = 8443;
 /// State shared between the GUI, the server and the audio callbacks.
 pub struct Shared {
     pub sinks: Mutex<Vec<Arc<audio::Sink>>>,
-    pub connected: AtomicBool,
+    /// Current phone session id, and when its last audio packet arrived.
+    pub session: Mutex<String>,
+    pub last_packet: Mutex<Option<Instant>>,
     pub phone_rate: AtomicU32,
     /// Highest |sample| since the GUI last looked, as f32 bits.
     pub peak: AtomicU32,
     pub bytes: AtomicU64,
-    pub generation: AtomicU64,
     pub error: Mutex<Option<String>>,
+    /// Last thing we heard from a phone: (its IP, when, what happened).
+    pub last_event: Mutex<Option<(String, Instant, String)>>,
+}
+
+impl Shared {
+    pub fn note(&self, ip: String, msg: impl Into<String>) {
+        *self.last_event.lock().unwrap() = Some((ip, Instant::now(), msg.into()));
+    }
 }
 
 fn main() -> eframe::Result {
     let shared = Arc::new(Shared {
         sinks: Mutex::new(Vec::new()),
-        connected: AtomicBool::new(false),
+        session: Mutex::new(String::new()),
+        last_packet: Mutex::new(None),
         phone_rate: AtomicU32::new(0),
         peak: AtomicU32::new(0),
         bytes: AtomicU64::new(0),
-        generation: AtomicU64::new(0),
         error: Mutex::new(None),
+        last_event: Mutex::new(None),
     });
 
     let ips = lan_ips();
@@ -211,7 +221,7 @@ impl eframe::App for App {
             self.last_bytes = b;
             self.last_tick = Instant::now();
         }
-        let connected = self.shared.connected.load(Ordering::Relaxed);
+        let connected = self.shared.last_packet.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
         let receiving = connected && self.rate_kbps > 50.0;
 
         egui::CentralPanel::default().show(root, |ui| {
@@ -242,6 +252,31 @@ impl eframe::App for App {
                     ("Waiting for phone to connect".to_string(), Color32::GRAY)
                 };
                 ui.label(RichText::new(text).color(color).strong().size(16.0));
+                if !receiving {
+                    match self.shared.last_event.lock().unwrap().as_ref() {
+                        Some((ip, when, msg)) => {
+                            ui.label(format!(
+                                "Last from phone {ip} ({}s ago): {msg}",
+                                when.elapsed().as_secs()
+                            ));
+                        }
+                        None => {
+                            ui.label(
+                                RichText::new(
+                                    "No phone has reached this PC yet. Open the address below on \
+                                     your phone (same Wi-Fi, not mobile data).",
+                                )
+                                .weak(),
+                            );
+                        }
+                    }
+                }
+                if receiving && !self.listen {
+                    ui.label(
+                        RichText::new("Audio is going to the virtual mic. Tick Listen below to hear it.")
+                            .color(Color32::from_rgb(120, 180, 255)),
+                    );
+                }
                 let bar = egui::ProgressBar::new(self.level.min(1.0))
                     .desired_height(14.0)
                     .fill(if self.level > 0.9 { Color32::RED } else { Color32::from_rgb(80, 200, 120) });
