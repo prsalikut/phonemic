@@ -43,7 +43,25 @@ pub struct Shared {
 
 impl Shared {
     pub fn note(&self, ip: String, msg: impl Into<String>) {
-        *self.last_event.lock().unwrap() = Some((ip, Instant::now(), msg.into()));
+        let msg = msg.into();
+        // Keep a history on disk: the window only shows the latest event.
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(tunnel::local_copy().with_file_name("events.log"))
+        {
+            use std::io::Write;
+            let now = time::OffsetDateTime::now_utc();
+            let _ = writeln!(
+                f,
+                "{} {:02}:{:02}:{:02}Z {ip} {msg}",
+                now.date(),
+                now.hour(),
+                now.minute(),
+                now.second()
+            );
+        }
+        *self.last_event.lock().unwrap() = Some((ip, Instant::now(), msg));
     }
 }
 
@@ -84,6 +102,11 @@ pub fn random_token() -> String {
     let mut b = [0u8; 12];
     getrandom::fill(&mut b).expect("random token");
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Exists when the user last chose local Wi-Fi mode.
+fn mode_file() -> std::path::PathBuf {
+    tunnel::local_copy().with_file_name("local-mode")
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -171,7 +194,7 @@ impl App {
         }
         let mut app = App {
             shared,
-            mode: Mode::Internet,
+            mode: if mode_file().exists() { Mode::Local } else { Mode::Internet },
             tunnel,
             written_link: String::new(),
             ips,
@@ -401,6 +424,7 @@ impl eframe::App for App {
                     // Deliberately small: many routers block this path.
                     if ui.small_button("Advanced: connect over local Wi-Fi instead").clicked() {
                         self.mode = Mode::Local;
+                        let _ = std::fs::write(mode_file(), "");
                     }
                     return;
                 }
@@ -410,6 +434,7 @@ impl eframe::App for App {
                 );
                 if ui.button("Back to the internet link (recommended)").clicked() {
                     self.mode = Mode::Internet;
+                    let _ = std::fs::remove_file(mode_file());
                 }
                 let url = self.url();
                 ui.vertical_centered(|ui| {

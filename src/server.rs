@@ -96,6 +96,19 @@ async fn run(shared: Arc<Shared>, port: u16, ips: Vec<IpAddr>) -> Result<()> {
     let (cert, key) = load_or_make_cert(&ips)?;
     let tls = RustlsConfig::from_pem(cert, key).await?;
     let lan_app = phone_routes("").with_state(shared.clone());
+
+    // Plain-HTTP page with no certificate, to tell a network problem from a TLS one.
+    let http_shared = shared.clone();
+    tokio::spawn(async move {
+        match tokio::net::TcpListener::bind(("0.0.0.0", HTTP_PORT)).await {
+            Ok(l) => {
+                let app = Router::new().fallback(http_test_page).with_state((http_shared, port));
+                let _ = axum::serve(l, app.into_make_service_with_connect_info::<SocketAddr>()).await;
+            }
+            Err(e) => http_shared.note("this PC".into(), format!("test page port {HTTP_PORT} unavailable: {e}")),
+        }
+    });
+
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     let acceptor = LogAcceptor { inner: axum_server::tls_rustls::RustlsAcceptor::new(tls), shared };
     axum_server::bind(addr)
@@ -103,6 +116,30 @@ async fn run(shared: Arc<Shared>, port: u16, ips: Vec<IpAddr>) -> Result<()> {
         .serve(lan_app.into_make_service_with_connect_info::<SocketAddr>())
         .await
         .map_err(|e| anyhow!("port {port}: {e}"))
+}
+
+const HTTP_PORT: u16 = 8088;
+
+async fn http_test_page(
+    State((shared, port)): State<(Arc<Shared>, u16)>,
+    ConnectInfo(a): Peer,
+    headers: HeaderMap,
+) -> Html<String> {
+    shared.note(a.ip().to_string(), "opened the plain test page: the network is OK");
+    // Only echo the Host header back if it is a bare IP address.
+    let host = headers
+        .get("host")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.split(':').next())
+        .and_then(|h| h.parse::<std::net::Ipv4Addr>().ok())
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "localhost".into());
+    Html(format!(
+        "<!DOCTYPE html><meta name=viewport content='width=device-width,initial-scale=1'>\
+         <body style='font-family:system-ui;background:#111;color:#eee;text-align:center;padding:40px'>\
+         <h1 style='color:#4d4'>Phone reached the PC</h1>\
+         <p><a style='color:#6af;font-size:22px' href='https://{host}:{port}/'>Open the mic page</a></p>"
+    ))
 }
 
 /// Audio as one POST per batch (fallback when WebSockets are unavailable).
