@@ -275,7 +275,7 @@ impl App {
             tunnel::State::Starting => {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Creating your internet link via Cloudflare...");
+                    ui.label("Creating your link. This can take up to 30 seconds; the QR code will appear here.");
                 });
             }
             tunnel::State::Downloading => {
@@ -396,13 +396,20 @@ impl eframe::App for App {
             ui.group(|ui| {
                 ui.set_width(ui.available_width());
                 ui.label(RichText::new("1. On your phone, scan or open:").strong());
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.mode, Mode::Internet, "Internet link (works anywhere)");
-                    ui.selectable_value(&mut self.mode, Mode::Local, "Same Wi-Fi");
-                });
                 if self.mode == Mode::Internet {
                     self.internet_section(ui);
+                    // Deliberately small: many routers block this path.
+                    if ui.small_button("Advanced: connect over local Wi-Fi instead").clicked() {
+                        self.mode = Mode::Local;
+                    }
                     return;
+                }
+                ui.colored_label(
+                    Color32::YELLOW,
+                    "Local Wi-Fi mode. Many routers block this. If your phone shows an error, go back.",
+                );
+                if ui.button("Back to the internet link (recommended)").clicked() {
+                    self.mode = Mode::Internet;
                 }
                 let url = self.url();
                 ui.vertical_centered(|ui| {

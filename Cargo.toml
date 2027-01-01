@@ -1,6 +1,6 @@
 [package]
 name = "phonemic"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 description = "Use your phone's microphone as a PC microphone over the LAN"
 

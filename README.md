@@ -36,7 +36,7 @@ The **Phone Mic** window opens. After a few seconds it shows a QR code with a li
 2. Tap **Start mic** and allow microphone access.
 3. The window turns green ("Receiving audio from phone") and the level bar moves when you talk.
 4. The link changes each time the app starts; the secret part means only someone with the QR code can use it.
-   Audio passes through Cloudflare. Prefer a direct connection? Pick **Same Wi-Fi** (needs a router that lets
+   Audio passes through Cloudflare. Prefer a direct connection? Click **Advanced: connect over local Wi-Fi instead** (needs a router that lets
    devices reach each other; accept the self-signed certificate warning once).
 5. In Discord / OBS / Zoom / Windows Sound settings, pick **CABLE Output (VB-Audio Virtual Cable)** as the microphone.
 
